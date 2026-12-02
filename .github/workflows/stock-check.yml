@@ -1,3 +1,4 @@
+
 name: Stock check
 
 on:
@@ -6,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       test_notify:
-        description: 'Send a test message to Discord instead of checking stock'
+        description: 'Send test messages to Discord instead of checking stock'
         type: boolean
         default: false
 
@@ -37,12 +38,20 @@ jobs:
           restore-keys: |
             stock-state-
 
-      - name: Test notification
+      # Test notifications
+      - name: Test Dotlife notification
         if: ${{ github.event.inputs.test_notify == 'true' }}
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
         run: python dotlife_stock_bot.py --test-notify
 
+      - name: Test Sony notification
+        if: ${{ github.event.inputs.test_notify == 'true' }}
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        run: python sony_store_bot.py --test-notify
+
+      # Normal stock checks
       - name: Check Dotlife stock
         if: ${{ github.event.inputs.test_notify != 'true' }}
         env:
@@ -55,6 +64,7 @@ jobs:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
         run: python sony_store_bot.py
 
+      # Save state
       - name: Save state
         if: ${{ always() }}
         uses: actions/cache/save@v4

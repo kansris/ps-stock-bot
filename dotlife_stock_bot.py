@@ -9,6 +9,9 @@ Dotlife stock bot: เช็คสต็อคสินค้า Sony Gaming Con
 กรองชื่อสินค้า:      python dotlife_stock_bot.py --watch "ps5,playstation 5"
 ทดสอบแจ้งเตือน:      python dotlife_stock_bot.py --test-notify
 
+ความทนทาน: ดึงข้อมูลพลาด (timeout / 429 / 5xx) จะลองใหม่อัตโนมัติ ถ้ายังพลาดก็ข้ามรอบนั้นเงียบๆ (exit 0)
+ถ้าพลาดติดกัน FAIL_ALERT_AFTER รอบ จะแจ้ง Discord 1 ครั้งและให้ job ขึ้นแดง
+
 แจ้งเตือน (ตั้งตัวแปรสภาพแวดล้อมอย่างใดอย่างหนึ่งหรือทั้งสอง):
   TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
   DISCORD_WEBHOOK
@@ -24,6 +27,8 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # URL ที่ copy มาจาก DevTools (query + variables ถูกแกะออกมาใช้ซ้ำอัตโนมัติ)
 RAW_URL = (
@@ -56,22 +61,41 @@ OPERATION = _qs["operationName"][0]
 BASE_VARS = json.loads(_qs["variables"][0])
 
 
+TIMEOUT = (8, 15)  # (connect, read) วินาที
+FAIL_ALERT_AFTER = 12  # พลาดติดกันกี่รอบถึงแจ้งเตือน (12 รอบ x 5 นาที = ราว 1 ชั่วโมง)
+
+
+def make_session() -> requests.Session:
+    s = requests.Session()
+    s.headers.update(HEADERS)
+    retry = Retry(
+        total=2,
+        backoff_factor=3,  # รอ 0s, 6s ระหว่างการลองใหม่
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset(["GET"]),
+        respect_retry_after_header=False,
+        raise_on_status=False,  # ลองครบแล้วให้คืน response สุดท้าย เพื่อให้โค้ดข้างล่างจัดการเอง
+    )
+    s.mount("https://", HTTPAdapter(max_retries=retry))
+    return s
+
+
+SESSION = make_session()
+
+
 def fetch_page(page: int) -> dict:
     variables = {**BASE_VARS, "currentPage": page}
-    r = requests.get(
+    r = SESSION.get(
         API,
         params={
             "query": QUERY,
             "operationName": OPERATION,
             "variables": json.dumps(variables, separators=(",", ":")),
         },
-        headers=HEADERS,
-        timeout=30,
+        timeout=TIMEOUT,
     )
     if r.status_code in (403, 429):
-        raise RuntimeError(
-            f"HTTP {r.status_code}: ถูกบล็อก/จำกัดความถี่ ลองเว้นระยะให้ห่างขึ้น หรือเปลี่ยนไปใช้ Playwright"
-        )
+        raise RuntimeError(f"HTTP {r.status_code}: ถูกบล็อก/จำกัดความถี่")
     r.raise_for_status()
     body = r.json()
     if body.get("errors"):
@@ -157,15 +181,47 @@ def fmt(v: dict) -> str:
     return line + f"\n{v['url']}"
 
 
+def load_state():
+    """คืน (items, failures); items เป็น None ถ้ายังไม่เคยบันทึกสถานะตั้งต้น"""
+    if not STATE_FILE.exists():
+        return None, 0
+    raw = json.loads(STATE_FILE.read_text())
+    if "items" in raw and "failures" in raw:
+        return raw["items"], int(raw["failures"])
+    return raw, 0  # รูปแบบเก่า (เก็บ sku -> ข้อมูล ตรงๆ)
+
+
+def save_state(items, failures: int) -> None:
+    STATE_FILE.write_text(
+        json.dumps({"items": items, "failures": failures}, ensure_ascii=False, indent=2)
+    )
+
+
 def run_once(watch: list) -> None:
-    current = fetch_all()
+    items, failures = load_state()
+
+    try:
+        current = fetch_all()
+    except Exception as e:
+        failures += 1
+        print(f"[error] ดึงข้อมูลไม่สำเร็จ ({failures} รอบติดกัน): {e}", file=sys.stderr)
+        save_state(items, failures)
+        if failures == FAIL_ALERT_AFTER:
+            notify(
+                f"⚠️ Dotlife bot ดึงข้อมูลไม่สำเร็จติดกัน {FAIL_ALERT_AFTER} รอบ\n"
+                f"ล่าสุด: {str(e)[:300]}"
+            )
+        if failures >= FAIL_ALERT_AFTER:
+            sys.exit(1)
+        return  # ข้ามรอบนี้เงียบๆ รอบหน้าลองใหม่
+
     if watch:
         current = {
             k: v for k, v in current.items() if any(w in v["name"].lower() for w in watch)
         }
 
-    first_run = not STATE_FILE.exists()
-    prev = {} if first_run else json.loads(STATE_FILE.read_text())
+    first_run = items is None
+    prev = {} if first_run else items
 
     in_stock = [v for v in current.values() if v["status"] == "IN_STOCK"]
     print(f"[{time.strftime('%H:%M:%S')}] ตรวจ {len(current)} รายการ, มีของ {len(in_stock)}")
@@ -184,9 +240,10 @@ def run_once(watch: list) -> None:
             msg = "🎮 Dotlife มีของแล้ว!\n\n" + "\n\n".join(fmt(v) for v in restocked)
             if not notify(msg):
                 print("แจ้งเตือนไม่สำเร็จ จะลองใหม่รอบหน้า", file=sys.stderr)
-                return  # ไม่บันทึกสถานะ เพื่อให้รอบหน้าแจ้งซ้ำ
+                save_state(items, 0)  # ไม่อัปเดตสถานะ เพื่อให้รอบหน้าแจ้งซ้ำ
+                sys.exit(1)
 
-    STATE_FILE.write_text(json.dumps(current, ensure_ascii=False, indent=2))
+    save_state(current, 0)
 
 
 def main() -> None:
@@ -210,6 +267,8 @@ def main() -> None:
     while True:
         try:
             run_once(watch)
+        except SystemExit:
+            pass
         except Exception as e:
             print(f"[error] {e}", file=sys.stderr)
         time.sleep(interval + random.uniform(0, 30))

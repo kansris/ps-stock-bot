@@ -157,9 +157,12 @@ def notify(text: str) -> bool:
     return ok
 
 
-def notify_changes(name: str, new: list, restocked: list) -> bool:
+def notify_changes(c: dict, new: list, restocked: list) -> bool:
     """ส่งรายการเปลี่ยนแปลง แบ่งเป็นหลายข้อความถ้ายาวเกิน"""
-    header = f"🎮 Sony Store ({name}) มีความเคลื่อนไหว!"
+    header = (
+        f"🎮 Sony Store ({c['name']}) มีความเคลื่อนไหว!\n"
+        f"ดูทั้งหมด: {SITE}/th/collections/{c['handle']}"
+    )
     blocks = [fmt(p, "🆕") for p in new] + [fmt(p, "🟢 กลับมามีของ:") for p in restocked]
     ok = True
     chunk = header
@@ -217,7 +220,7 @@ def run_once() -> None:
 
         new, restocked = diff(state.get(name, {}), snap)
         if new or restocked:
-            if not notify_changes(name, new, restocked):
+            if not notify_changes(c, new, restocked):
                 print(f"[{name}] แจ้งเตือนไม่สำเร็จ จะลองใหม่รอบหน้า", file=sys.stderr)
                 notify_problems.append(name)
                 continue  # ไม่บันทึกสถานะของ collection นี้ เพื่อให้รอบหน้าแจ้งซ้ำ
